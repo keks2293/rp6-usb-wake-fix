@@ -1,0 +1,13 @@
+# usb-wake-fix - keep the Qualcomm dwc3 USB controller runtime-active.
+#
+# This runs after 60-armada-usb-autosuspend.rules, which deliberately sets
+# power/control=auto on the dwc3-qcom glue device. On SM8550 handhelds the
+# glue's runtime-autosuspend path leaves the USB2 HS PHY out of L2 and the
+# port stops working a few seconds after resume.
+#
+# See https://github.com/keks2293/rp6-usb-wake-fix
+
+ACTION=="add|bind|change", SUBSYSTEM=="platform", KERNEL=="*.usb", DRIVERS=="dwc3-qcom", RUN+="/etc/usb-wake-fix/usb-wake-fix sync"
+
+# Re-evaluate when a device is plugged into or removed from the port.
+ACTION=="add|remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", RUN+="/etc/usb-wake-fix/usb-wake-fix sync"

@@ -1,0 +1,266 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# usb-wake-fix - keep Qualcomm dwc3 USB controllers out of the broken
+# runtime-autosuspend path that leaves the port dead after resume.
+#
+# This is a userspace workaround. See docs/KERNEL.md for the underlying
+# driver bug.
+
+set -uo pipefail
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+SELF=${0##*/}
+TAG=usb-wake-fix
+SYSFS=${USB_WAKE_FIX_SYSFS:-/sys}
+DRIVER=${USB_WAKE_FIX_DRIVER:-dwc3-qcom}
+MODE=${USB_WAKE_FIX_MODE:-on}
+CONF=${USB_WAKE_FIX_CONF:-/etc/usb-wake-fix.conf}
+DRY_RUN=${USB_WAKE_FIX_DRY_RUN:-0}
+
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && . "$CONF"
+
+usage() {
+    cat <<EOF
+Usage: $SELF <command>
+
+Commands:
+  sync             Apply the runtime-PM policy to every dwc3-qcom controller.
+                   Safe to call from udev and from a system-sleep hook.
+  status           Print controller, USB device and power state.
+  recover          Resume a controller that is still runtime-suspended.
+  recover --rebind Reset the controller (unbind/bind) if it is still stuck.
+                   Disruptive: all USB devices are disconnected and re-probed.
+  rebind           Force an unbind/bind of every dwc3-qcom controller, even if
+                   the controller claims to be active. Disruptive.
+  version          Print the version.
+
+Environment / /etc/usb-wake-fix.conf:
+  USB_WAKE_FIX_MODE=on|attached|restore
+                                   'on' keeps the controller runtime-active
+                                   always. 'attached' only does so while a USB
+                                   device is plugged in (saves power).
+                                   'restore' puts it back to the distro default
+                                   ('auto'); used by uninstall.
+  USB_WAKE_FIX_DRY_RUN=1          Do not write sysfs.
+  USB_WAKE_FIX_SYSFS=/sys         For testing.
+EOF
+}
+
+log() {
+    printf '%s: %s\n' "$TAG" "$*" >&2
+    # udev/stdout may be detached; keep a copy in the journal too.
+    if [[ ! -t 1 ]]; then
+        logger -t "$TAG" -- "$*" 2>/dev/null || true
+    fi
+}
+
+warn() { log "warning: $*"; }
+
+case $MODE in
+    on|attached|restore) ;;
+    *)
+        warn "unknown USB_WAKE_FIX_MODE='$MODE'; falling back to 'on'"
+        MODE=on
+        ;;
+esac
+
+controllers() {
+    local dev name
+    for dev in "$SYSFS"/bus/platform/devices/*.usb; do
+        [[ -e $dev ]] || continue
+        [[ -e $dev/driver ]] || continue
+        name=$(basename "$(readlink -f "$dev/driver" 2>/dev/null)") || continue
+        [[ $name == "$DRIVER" ]] || continue
+        printf '%s\n' "$dev"
+    done
+}
+
+# Any non-root-hub USB device present?
+has_usb_devices() {
+    local f
+    for f in "$SYSFS"/bus/usb/devices/[0-9]*-*; do
+        [[ -e $f ]] || continue
+        [[ -e $f/idVendor ]] && return 0
+    done
+    return 1
+}
+
+write_control() {
+    local dev=$1 ctl=$2 name cur
+    name=$(basename "$(readlink -f "$dev" 2>/dev/null)") || name=${dev##*/}
+    cur=$(cat "$dev/power/control" 2>/dev/null || true)
+    [[ $cur == "$ctl" ]] && return 0
+
+    if [[ $DRY_RUN == 1 ]]; then
+        log "dry-run: would set $name power/control=$ctl (currently ${cur:-unknown})"
+        return 0
+    fi
+
+    if ! printf '%s\n' "$ctl" >"$dev/power/control" 2>/dev/null; then
+        warn "failed to write $name power/control=$ctl"
+        return 1
+    fi
+    log "set $name power/control=$ctl (was ${cur:-unknown})"
+}
+
+cmd_sync() {
+    local dev ctl rc=0 attached=0
+
+    has_usb_devices && attached=1
+
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        case $MODE in
+            attached)
+                if (( attached )); then ctl=on; else ctl=auto; fi
+                ;;
+            restore) ctl=auto ;;
+            *)       ctl=on ;;
+        esac
+        write_control "$dev" "$ctl" || rc=1
+    done < <(controllers)
+
+    return $rc
+}
+
+cmd_status() {
+    local dev name model attached
+
+    model=$(tr -d '\0' <"$SYSFS/firmware/devicetree/base/model" 2>/dev/null || true)
+    printf 'model: %s\n' "${model:-unknown}"
+    printf 'mode: %s\n' "$MODE"
+    if has_usb_devices; then
+        printf 'usb devices: attached\n'
+    else
+        printf 'usb devices: none\n'
+    fi
+
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        name=$(basename "$(readlink -f "$dev" 2>/dev/null)") || name=${dev##*/}
+        printf 'controller: %s\n' "$name"
+        printf '  power/control:                %s\n' "$(cat "$dev/power/control" 2>/dev/null)"
+        printf '  power/runtime_status:         %s\n' "$(cat "$dev/power/runtime_status" 2>/dev/null)"
+        printf '  power/runtime_suspended_time: %s ms\n' "$(cat "$dev/power/runtime_suspended_time" 2>/dev/null)"
+    done < <(controllers)
+
+    printf 'HS-PHY L2 warnings this boot: '
+    if journalctl -k -b --no-pager >/dev/null 2>&1; then
+        journalctl -k -b --no-pager 2>/dev/null | grep -c 'HS-PHY not in L2' || true
+    else
+        printf 'unknown (journalctl unavailable)\n'
+    fi
+}
+
+cmd_recover() {
+    local rebind=0
+    [[ ${1:-} == --rebind ]] && rebind=1
+
+    local dev name status waited
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        name=$(basename "$(readlink -f "$dev" 2>/dev/null)") || name=${dev##*/}
+        status=$(cat "$dev/power/runtime_status" 2>/dev/null || true)
+
+        case $status in
+            suspended|suspending)
+                log "$name is $status after resume; forcing runtime-active"
+                write_control "$dev" on || true
+                ;;
+            *)
+                log "$name is ${status:-unknown}; nothing to resume"
+                ;;
+        esac
+
+        waited=0
+        while [[ $(cat "$dev/power/runtime_status" 2>/dev/null) != active && $waited -lt 20 ]]; do
+            sleep 0.25
+            waited=$((waited + 1))
+        done
+
+        status=$(cat "$dev/power/runtime_status" 2>/dev/null || true)
+        [[ $status == active ]] && continue
+
+        if (( rebind )); then
+            rebind_controller "$dev"
+        else
+            warn "$name is still $status; rerun '$SELF recover --rebind' to reset the controller"
+        fi
+    done < <(controllers)
+}
+
+cmd_rebind() {
+    local dev rc=0
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        rebind_controller "$dev" || rc=1
+    done < <(controllers)
+    return $rc
+}
+
+rebind_controller() {
+    local dev=$1 name driver_dir root_src tran i
+
+    name=$(basename "$(readlink -f "$dev" 2>/dev/null)") || name=${dev##*/}
+    driver_dir="$SYSFS/bus/platform/drivers/$DRIVER"
+
+    if [[ $DRY_RUN == 1 ]]; then
+        log "dry-run: would unbind/bind $name via $driver_dir"
+        return 0
+    fi
+
+    if [[ ! -w $driver_dir/unbind || ! -w $driver_dir/bind ]]; then
+        warn "cannot rebind $name: $driver_dir is not writable"
+        return 1
+    fi
+
+    # Do not pull the rug out from under a root filesystem on USB.
+    if command -v findmnt >/dev/null 2>&1; then
+        root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+        if [[ -n $root_src ]] && command -v lsblk >/dev/null 2>&1; then
+            tran=$(lsblk -no TRAN "$root_src" 2>/dev/null | head -n1 || true)
+            if [[ $tran == usb ]]; then
+                warn "refusing to rebind $name: root filesystem is on USB ($root_src)"
+                return 1
+            fi
+        fi
+    fi
+
+    log "rebinding $name"
+    if ! printf '%s\n' "$name" >"$driver_dir/unbind" 2>/dev/null; then
+        warn "failed to unbind $name"
+        return 1
+    fi
+    sleep 1
+    if ! printf '%s\n' "$name" >"$driver_dir/bind" 2>/dev/null; then
+        warn "failed to bind $name"
+        return 1
+    fi
+
+    for i in $(seq 1 60); do
+        [[ -e "$SYSFS/bus/usb/devices/usb1" ]] && break
+        sleep 0.25
+    done
+
+    if [[ -e "$SYSFS/bus/usb/devices/usb1" ]]; then
+        log "$name rebound; USB root hub is back"
+        return 0
+    fi
+
+    warn "$name rebound, but no USB root hub appeared"
+    return 1
+}
+
+case ${1:-} in
+    sync)    cmd_sync ;;
+    status)  cmd_status ;;
+    recover) shift; cmd_recover "$@" ;;
+    rebind)  cmd_rebind ;;
+    version) printf '%s\n' "usb-wake-fix 1.0.0" ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

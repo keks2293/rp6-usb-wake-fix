@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep the Qualcomm dwc3 USB controller runtime-active (usb-wake-fix)
+Documentation=https://github.com/keks2293/rp6-usb-wake-fix
+After=sysinit.target
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/usb-wake-fix/usb-wake-fix sync
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Re-apply the dwc3 runtime-PM policy after system resume. The udev rule
+# normally does this, but the controller can be re-probed during resume
+# without emitting a udev event we see.
+#
+# Set USB_WAKE_FIX_RECOVER=1 in /etc/usb-wake-fix.conf (or the environment)
+# to also unbind/rebind a controller that is still stuck suspended.
+# That is disruptive: every USB device is disconnected and re-enumerated.
+
+set -u
+
+[[ ${1:-} == post ]] || exit 0
+
+helper=${USB_WAKE_FIX_HELPER:-/etc/usb-wake-fix/usb-wake-fix}
+[[ -x $helper ]] || exit 0
+
+"$helper" sync || true
+
+if [[ ${USB_WAKE_FIX_RECOVER:-0} == 1 ]]; then
+    "$helper" recover --rebind || true
+fi
+
+exit 0

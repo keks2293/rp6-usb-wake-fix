@@ -1,0 +1,197 @@
+# rp6-usb-wake-fix
+
+Keep USB working after resume on Qualcomm SM8550/QCS8550 handhelds, tested on
+the **Retroid Pocket 6** running **Armada OS**.
+
+The workaround stops the `dwc3-qcom` USB controller from entering its broken
+runtime-autosuspend path. The real bug is in the kernel; see
+[docs/KERNEL.md](docs/KERNEL.md).
+
+## Symptom
+
+- A USB keyboard, mouse, dock or SSD stops working after waking from sleep.
+- It may work for a few seconds after resume and then die.
+- Replugging sometimes helps; otherwise only a reboot recovers the port.
+- The kernel log shows:
+
+```text
+dwc3-qcom a600000.usb: port-1 HS-PHY not in L2
+```
+
+On the affected unit the warning appeared 6 seconds after every resume,
+matching the 5-second runtime-autosuspend delay:
+
+```text
+18:58:41  PM: suspend exit
+18:58:47  dwc3-qcom a600000.usb: port-1 HS-PHY not in L2
+```
+
+## Root cause
+
+Armada OS deliberately enables runtime autosuspend for the dwc3-qcom glue
+device to save power (`/usr/lib/udev/rules.d/60-armada-usb-autosuspend.rules`).
+On this SoC the glue driver suspends the controller even when the USB2 HS PHY
+did not enter L2. The controller is then left in a state where the port no
+longer works.
+
+`dwc3_qcom_suspend()` only logs the failed L2 check and continues:
+
+```c
+if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+        dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+...
+clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+```
+
+## What this repo does
+
+1. A udev rule runs after Armada's autosuspend rule and sets the controller's
+   `power/control` to `on`, overriding the bad runtime suspend.
+2. A helper re-applies the policy when USB devices are added/removed and after
+   system resume.
+3. An optional recovery command can unbind/rebind a controller that is already
+   stuck, without rebooting.
+
+By default the controller is kept runtime-active all the time. If battery
+life matters, `attached` mode only does this while a USB device is plugged in;
+see [Configuration](#configuration).
+
+## Install
+
+```bash
+git clone https://github.com/keks2293/rp6-usb-wake-fix.git
+cd rp6-usb-wake-fix
+sudo ./install.sh
+```
+
+Everything is installed under `/etc`, so it survives immutable
+rpm-ostree/bootc image updates:
+
+```text
+/etc/usb-wake-fix/usb-wake-fix
+/etc/udev/rules.d/99-usb-wake-fix.rules
+/etc/systemd/system/usb-wake-fix.service
+/etc/systemd/system-sleep/90-usb-wake-fix
+```
+
+Check it:
+
+```bash
+sudo /etc/usb-wake-fix/usb-wake-fix status
+```
+
+Expected:
+
+```text
+model: Retroid Pocket 6
+mode: on
+usb devices: attached
+controller: a600000.usb
+  power/control:                on
+  power/runtime_status:         active
+  power/runtime_suspended_time: 0 ms
+HS-PHY L2 warnings this boot: 0
+```
+
+## Verify
+
+1. Suspend and resume the handheld.
+2. Check that USB input and storage still work.
+3. Re-run the status command and compare the L2 warning count.
+4. `dmesg | grep 'HS-PHY not in L2'` should stop growing after resume.
+
+> A warning logged **during** system suspend is not automatically a failure;
+> the important part is that the controller is not runtime-suspended right
+> after resume and that the port still works.
+
+## Configuration
+
+Optional `/etc/usb-wake-fix.conf`:
+
+```bash
+# on       - controller is always runtime-active (default, most reliable)
+# attached - runtime-active only while something is plugged in (less idle drain)
+# restore  - put the controller back to the distro default (auto)
+USB_WAKE_FIX_MODE=on
+
+# Set to 1 to let the resume hook unbind/rebind a controller that is still
+# stuck suspended. Disruptive: all USB devices are re-enumerated.
+# USB_WAKE_FIX_RECOVER=0
+```
+
+`attached` mode is a good compromise: Armada's power saving still works when
+the port is empty, but the broken autosuspend is disabled whenever a dock,
+hub, keyboard or drive is connected.
+
+Apply a change with:
+
+```bash
+sudo /etc/usb-wake-fix/usb-wake-fix sync
+```
+
+## If USB is already dead
+
+If the controller reports `suspended`:
+
+```bash
+sudo /etc/usb-wake-fix/usb-wake-fix recover --rebind
+```
+
+If the controller claims to be `active` but the port is still dead, force a
+rebind. This disconnects every USB device for a few seconds:
+
+```bash
+sudo /etc/usb-wake-fix/usb-wake-fix rebind
+```
+
+Without this repo installed, the manual equivalent is:
+
+```bash
+echo a600000.usb | sudo tee /sys/bus/platform/drivers/dwc3-qcom/unbind
+sleep 1
+echo a600000.usb | sudo tee /sys/bus/platform/drivers/dwc3-qcom/bind
+```
+
+Do **not** do that if your root filesystem is on a USB drive.
+
+## Uninstall
+
+```bash
+sudo ./uninstall.sh
+```
+
+This removes the rule/service/helper and restores `power/control=auto`, i.e.
+Armada's original power-saving behaviour.
+
+## Diagnostics
+
+```bash
+./diagnose.sh
+```
+
+It prints the model, controller power state, USB devices, kernel messages,
+warning count and the relevant udev rules. Attach that output to a bug report.
+
+## Why not just delete Armada's rule?
+
+`60-armada-usb-autosuspend.rules` exists because an active DWC3 holds a
+1 GB/s USB-to-DDR interconnect vote that blocks lower DDR power states. Removing
+it increases idle drain everywhere. This repo scopes the override to the
+controller and can be limited to the times a device is actually attached.
+
+The proper fix is to abort runtime suspend when the PHY did not reach L2; see
+[docs/KERNEL.md](docs/KERNEL.md). Once that is in the kernel, this repo is no
+longer needed.
+
+## Tested on
+
+| Device | SoC | OS | Kernel | Result |
+| --- | --- | --- | --- | --- |
+| Retroid Pocket 6 | QCS8550 / SM8550 | Armada 20261109 (Fedora 44 base) | 7.2.6 | Diagnosis reproduced; helper/install tested in a staged install |
+
+Other `dwc3-qcom` handhelds may be affected. Please open an issue with the
+output of `./diagnose.sh` if you test it on another device.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
