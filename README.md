@@ -43,6 +43,19 @@ if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
 clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 ```
 
+## Do I need a kernel patch?
+
+**No, not to get USB working again.** The udev override prevents the broken
+runtime suspend, so the port stays alive across resume. The trade-off is that
+the controller keeps its USB-to-DDR interconnect vote while active, which
+costs some idle power. Use `USB_WAKE_FIX_MODE=attached` to limit that cost to
+the times a device is plugged in.
+
+A kernel patch is the better long-term fix because it can keep autosuspend
+enabled when the PHY is healthy and only skip the bad suspend. It also fixes
+the problem for every distro and every board using this glue driver. See
+[docs/KERNEL.md](docs/KERNEL.md) for the analysis and a patch sketch.
+
 ## What this repo does
 
 1. A udev rule runs after Armada's autosuspend rule and sets the controller's
