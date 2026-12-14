@@ -1,0 +1,89 @@
+From d2c2563244c49125c1f0256e98cedf80dbc7e6aa Mon Sep 17 00:00:00 2001
+From: Ruslan Mitkov <rusmitkov@gmail.com>
+Date: Mon, 14 Dec 2026 10:09:07 +0800
+Subject: [PATCH] TEST ONLY: usb: dwc3: qcom: abort runtime suspend if HS-PHY
+ is not in L2
+
+Backport of the usb-next fix to v7.2.6 for testing on Armada OS.
+
+v7.2.6 does not have the pm_message_t refactor, so this version passes an
+explicit runtime argument to dwc3_qcom_suspend() instead.  Not for
+upstream submission.
+
+Signed-off-by: Ruslan Mitkov <rusmitkov@gmail.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 34 ++++++++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index f43f73ac3..c18719b0e 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -335,8 +335,9 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+ }
+ 
+-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
++static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool runtime)
+ {
++	bool l2_failed = false;
+ 	u32 val;
+ 	int i, ret;
+ 
+@@ -345,9 +346,25 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 
+ 	for (i = 0; i < qcom->num_ports; i++) {
+ 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+-		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
++		if (!(val & PWR_EVNT_LPM_IN_L2_MASK)) {
+ 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
++			l2_failed = true;
++		}
+ 	}
++
++	/*
++	 * Do not tear down the glue on a runtime suspend if the PHY did not
++	 * reach L2.  On some platforms the controller never recovers the port
++	 * after such a suspend.  The caller has already runtime-suspended the
++	 * DWC3 core and rolls it back on -EBUSY.  The PM core treats -EBUSY
++	 * as a transient failure and keeps the device active.
++	 *
++	 * System suspend still has to continue: aborting the whole system
++	 * suspend because one USB port did not enter L2 would be worse.
++	 */
++	if (l2_failed && runtime)
++		return -EBUSY;
++
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 
+ 	ret = dwc3_qcom_interconnect_disable(qcom);
+@@ -756,7 +773,7 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = dwc3_qcom_suspend(qcom, wakeup);
++	ret = dwc3_qcom_suspend(qcom, wakeup, false);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -809,7 +826,16 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return dwc3_qcom_suspend(qcom, true);
++	ret = dwc3_qcom_suspend(qcom, true, true);
++	if (ret) {
++		int rollback = dwc3_runtime_resume(&qcom->dwc);
++
++		if (rollback)
++			dev_err(dev, "failed to resume DWC3 core: %d\n",
++				rollback);
++	}
++
++	return ret;
+ }
+ 
+ static int dwc3_qcom_runtime_resume(struct device *dev)
+-- 
+2.56.0
+

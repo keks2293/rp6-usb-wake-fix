@@ -18,6 +18,9 @@ Proposed mainline fix for the `dwc3-qcom` runtime-suspend bug described in
   patched kernel has booted on the Retroid Pocket 6 and survived
   suspend/resume.
 
+For testing on Armada's 7.2.6 kernel, use the test-only backport in
+[testing/](testing/README.md). It is not for upstream submission.
+
 It is based on `usb-next` because the `dwc3_qcom_suspend()` refactor to
 `pm_message_t` / `PMSG_IS_AUTO()` lives there. That refactor is not in
 mainline and not in Armada's 7.2.6 kernel, so a 7.2.6 test build needs a small
