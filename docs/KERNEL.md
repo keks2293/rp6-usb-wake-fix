@@ -93,6 +93,39 @@ for this board, or a driver check of the actual HS-PHY state in
 `dwc3_qcom_runtime_idle()`. Either way, the policy decision belongs in the
 kernel instead of a userspace udev rule.
 
+## Upstream status (2026-12-13)
+
+Checked `torvalds/master`, `linux-next`, the USB tree and the mailing-list
+archives. There is **no upstream fix for this case yet**. Mainline still has
+the unconditional check, logs the error and continues into suspend.
+
+These dwc3-qcom changes are in `linux-next` but not yet in mainline:
+
+| Commit | Subject | Effect on this bug |
+| --- | --- | --- |
+| `b8a269b6` | Distinguish PM and runtime suspend/resume paths (Faisal Hassan, Qualcomm) | Groundwork only. Passes `pm_message_t` and uses `PMSG_IS_AUTO()`; no behaviour change. |
+| `b39754cc` | Check for L2 only when suspending a host with wakeup (Fabricio Akio) | Removes false warnings in peripheral mode. Does not help the RP6: runtime PM always counts as wakeup, and the RP6 is a host, so the check still runs. |
+| `d68a0893` | check for hcd in `dwc3_qcom_read_usb2_speed` (Prashanth K) | Prevents the oops when xHCI probe already failed; does not keep the port alive. |
+| `a6c9063e` | Disarm wakeup IRQs on system suspend without wakeup (Faisal Hassan) | System-suspend IRQ bookkeeping only. |
+
+The DP-only / UTMI PIPE / xHCI-reset series (Joonhoe Kim, Filippo Falezza,
+Prashanth K) that Armada carries as patches 0627-0632 fixes the AYN Thor
+failure with a 4-lane DisplayPort sink (Armada issue #959). That is a
+different failure: the combo PHY stays in DP-only mode, `usb_init_count` is
+mismatched and `dwc3_qcom_pm_resume` returns `-110`. None of those patches
+touch the runtime-autosuspend path.
+
+Armada's autosuspend rule is intentional. Commit `98d8f537` ("only
+autosuspend the DWC3 controller, not whole USB tree") keeps the controller
+autosuspended so it drops its 1 GB/s USB-to-DDR interconnect vote when the
+port is idle. The rule is correct for an idle port; the kernel's response to a
+failed L2 entry is the bug.
+
+What is still missing upstream is the actual fix: return an error from
+`dwc3_qcom_suspend()` for the runtime path when the L2 check fails, and roll
+back `dwc3_runtime_suspend()`. The `PMSG_IS_AUTO()` refactor above makes that
+patch straightforward to write and test.
+
 ## Reporting upstream
 
 Useful search terms:
