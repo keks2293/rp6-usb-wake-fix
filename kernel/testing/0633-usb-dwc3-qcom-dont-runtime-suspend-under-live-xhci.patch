@@ -1,22 +1,27 @@
-From d2c2563244c49125c1f0256e98cedf80dbc7e6aa Mon Sep 17 00:00:00 2001
+From 99eb3a04af89829f0390ae4ce83fa70f1a9c4df9 Mon Sep 17 00:00:00 2001
 From: Ruslan Mitkov <rusmitkov@gmail.com>
 Date: Mon, 14 Dec 2026 10:09:07 +0800
-Subject: [PATCH] TEST ONLY: usb: dwc3: qcom: abort runtime suspend if HS-PHY
- is not in L2
+Subject: [PATCH] TEST ONLY: usb: dwc3: qcom: don't runtime suspend under a
+ live xHCI host
 
 Backport of the usb-next fix to v7.2.6 for testing on Armada OS.
 
+The glue now refuses a runtime suspend while the xHCI child is active,
+and also refuses it when the HS-PHY did not enter L2 after the core was
+suspended.  The DWC3 core is rolled back on either error.
+
 v7.2.6 does not have the pm_message_t refactor, so this version passes an
-explicit runtime argument to dwc3_qcom_suspend() instead.  Not for
-upstream submission.
+explicit runtime argument to dwc3_qcom_suspend() instead.  Its L2 check
+also runs for peripheral mode, unlike the usb-next version, which only
+checks a host with wakeup enabled.  Not for upstream submission.
 
 Signed-off-by: Ruslan Mitkov <rusmitkov@gmail.com>
 ---
- drivers/usb/dwc3/dwc3-qcom.c | 34 ++++++++++++++++++++++++++++++----
- 1 file changed, 30 insertions(+), 4 deletions(-)
+ drivers/usb/dwc3/dwc3-qcom.c | 45 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 41 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
-index f43f73ac3..c18719b0e 100644
+index f43f73ac3..1c6914a0b 100644
 --- a/drivers/usb/dwc3/dwc3-qcom.c
 +++ b/drivers/usb/dwc3/dwc3-qcom.c
 @@ -335,8 +335,9 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
@@ -66,7 +71,22 @@ index f43f73ac3..c18719b0e 100644
  	if (ret)
  		return ret;
  
-@@ -809,7 +826,16 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+@@ -805,11 +822,31 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 	int ret;
+ 
++	/*
++	 * The glue can only be torn down after the xHCI host controller has
++	 * suspended the bus.  Runtime PM may be enabled for the glue alone
++	 * from userspace through power/control while xHCI keeps its default
++	 * runtime PM disabled, which would otherwise disable the clocks under
++	 * a live controller.
++	 */
++	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST &&
++	    (!dwc->xhci || !pm_runtime_status_suspended(&dwc->xhci->dev)))
++		return -EBUSY;
++
+ 	ret = dwc3_runtime_suspend(&qcom->dwc);
  	if (ret)
  		return ret;
  

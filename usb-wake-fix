@@ -39,12 +39,10 @@ Commands:
   version          Print the version.
 
 Environment / /etc/usb-wake-fix.conf:
-  USB_WAKE_FIX_MODE=on|attached|restore
+  USB_WAKE_FIX_MODE=on|restore
                                    'on' keeps the controller runtime-active
-                                   always. 'attached' only does so while a USB
-                                   device is plugged in (saves power).
-                                   'restore' puts it back to the distro default
-                                   ('auto'); used by uninstall.
+                                   always. 'restore' puts it back to the
+                                   distro default ('auto'); used by uninstall.
   USB_WAKE_FIX_DRY_RUN=1          Do not write sysfs.
   USB_WAKE_FIX_SYSFS=/sys         For testing.
 EOF
@@ -61,7 +59,11 @@ log() {
 warn() { log "warning: $*"; }
 
 case $MODE in
-    on|attached|restore) ;;
+    on|restore) ;;
+    attached)
+        warn "'attached' mode is unsafe: releasing the glue to auto while xHCI is active kills the port; using 'on'"
+        MODE=on
+        ;;
     *)
         warn "unknown USB_WAKE_FIX_MODE='$MODE'; falling back to 'on'"
         MODE=on
@@ -108,16 +110,11 @@ write_control() {
 }
 
 cmd_sync() {
-    local dev ctl rc=0 attached=0
-
-    has_usb_devices && attached=1
+    local dev ctl rc=0
 
     while IFS= read -r dev; do
         [[ -n $dev ]] || continue
         case $MODE in
-            attached)
-                if (( attached )); then ctl=on; else ctl=auto; fi
-                ;;
             restore) ctl=auto ;;
             *)       ctl=on ;;
         esac

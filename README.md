@@ -28,13 +28,18 @@ matching the 5-second runtime-autosuspend delay:
 
 ## Root cause
 
-Armada OS deliberately enables runtime autosuspend for the dwc3-qcom glue
-device to save power (`/usr/lib/udev/rules.d/60-armada-usb-autosuspend.rules`).
-On this SoC the glue driver suspends the controller even when the USB2 HS PHY
-did not enter L2. The controller is then left in a state where the port no
-longer works.
+Armada OS enables runtime autosuspend for the `dwc3-qcom` glue device to save
+power (`/usr/lib/udev/rules.d/60-armada-usb-autosuspend.rules`). That
+overrides a deliberate driver policy: `dwc3_core_probe()` calls
+`pm_runtime_forbid()` on the glue, and xHCI keeps its own runtime PM off
+(`xhci_plat_probe()` forbids it and expects userspace to opt in).
 
-`dwc3_qcom_suspend()` only logs the failed L2 check and continues:
+The result is a half-enabled power chain. Five seconds after resume the glue
+runtime-suspends while the xHCI host controller is still active. The bus is
+therefore in U0, the HS PHY cannot enter L2, and the glue disables the USB
+clocks and the interconnect anyway. The hub and all attached devices drop off.
+
+`dwc3_qcom_suspend()` notices the bad state but only logs it and continues:
 
 ```c
 if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
@@ -45,16 +50,17 @@ clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 
 ## Do I need a kernel patch?
 
-**No, not to get USB working again.** The udev override prevents the broken
-runtime suspend, so the port stays alive across resume. The trade-off is that
-the controller keeps its USB-to-DDR interconnect vote while active, which
-costs some idle power. Use `USB_WAKE_FIX_MODE=attached` to limit that cost to
-the times a device is plugged in.
+**No, not to get USB working again.** Keeping the glue at
+`power/control=on` restores the driver's default and prevents the broken
+runtime suspend. The trade-off is that the controller keeps its USB-to-DDR
+interconnect vote while active, which costs some idle power.
 
-A kernel patch is the better long-term fix because it can keep autosuspend
-enabled when the PHY is healthy and only skip the bad suspend. It also fixes
-the problem for every distro and every board using this glue driver. See
-[docs/KERNEL.md](docs/KERNEL.md) for the analysis and a patch sketch.
+A kernel patch is the better long-term fix because it makes the driver safe
+even when userspace enables runtime PM: refuse the suspend while xHCI is
+active, and abort it if the HS-PHY still fails to enter L2. That fixes the
+problem for every distro and every board using this glue driver. See
+[docs/KERNEL.md](docs/KERNEL.md) for the analysis and [kernel/](kernel/) for
+the proposed patch.
 
 ### Upstream status (December 2026)
 
@@ -64,12 +70,13 @@ the warning and runtime-suspends the controller anyway.
 `linux-next` has Qualcomm's PM refactor (distinguishing runtime from system
 suspend) and a change that only checks L2 for a host with wakeup. The RP6 is
 exactly a host with wakeup during runtime suspend, so the check still runs and
-still continues. There is no patch that aborts runtime suspend when the L2
-check fails. See [docs/KERNEL.md](docs/KERNEL.md#upstream-status-2026-12-13)
-for the commits and why they do not cover this bug.
+still continues. There is no patch that refuses runtime suspend while the
+xHCI child is active or when the L2 check fails. See
+[docs/KERNEL.md](docs/KERNEL.md#upstream-status-2026-12-13) for the commits
+and why they do not cover this bug.
 
 The refactor is useful groundwork: it makes the runtime path explicit, so the
-patch sketched in `docs/KERNEL.md` is now easier to write and submit.
+patch in [kernel/](kernel/) is straightforward to submit.
 
 A proposed upstream patch is in [kernel/](kernel/README.md). It is
 `checkpatch`-clean but has not been hardware-tested yet; that directory has
@@ -84,9 +91,9 @@ the recipients, the send command and the test checklist.
 3. An optional recovery command can unbind/rebind a controller that is already
    stuck, without rebooting.
 
-By default the controller is kept runtime-active all the time. If battery
-life matters, `attached` mode only does this while a USB device is plugged in;
-see [Configuration](#configuration).
+By default the controller is kept runtime-active all the time. Releasing it
+back to `auto` without enabling xHCI runtime PM as well is not safe, so that
+mode is intentionally not offered.
 
 ## Install
 
@@ -142,7 +149,6 @@ Optional `/etc/usb-wake-fix.conf`:
 
 ```bash
 # on       - controller is always runtime-active (default, most reliable)
-# attached - runtime-active only while something is plugged in (less idle drain)
 # restore  - put the controller back to the distro default (auto)
 USB_WAKE_FIX_MODE=on
 
@@ -151,9 +157,10 @@ USB_WAKE_FIX_MODE=on
 # USB_WAKE_FIX_RECOVER=0
 ```
 
-`attached` mode is a good compromise: Armada's power saving still works when
-the port is empty, but the broken autosuspend is disabled whenever a dock,
-hub, keyboard or drive is connected.
+The old `attached` mode is rejected: setting the glue back to `auto` while
+xHCI is still active is exactly the broken state, and with the port already
+dead the hotplug event that would re-apply the policy never arrives. It now
+falls back to `on` with a warning.
 
 Apply a change with:
 
@@ -207,11 +214,15 @@ warning count and the relevant udev rules. Attach that output to a bug report.
 ## Why not just delete Armada's rule?
 
 `60-armada-usb-autosuspend.rules` exists because an active DWC3 holds a
-1 GB/s USB-to-DDR interconnect vote that blocks lower DDR power states. Removing
-it increases idle drain everywhere. This repo scopes the override to the
-controller and can be limited to the times a device is actually attached.
+1 GB/s USB-to-DDR interconnect vote that blocks lower DDR power states. The
+intent is valid, but the rule currently enables runtime PM on the glue alone.
+To keep that power saving safely, xHCI (and the USB devices) must be allowed
+to autosuspend as well, so the bus is actually suspended before the glue is
+torn down. Until that policy exists, keeping the glue at `on` is the correct
+trade-off.
 
-The proper fix is to abort runtime suspend when the PHY did not reach L2; see
+The proper kernel fix is to refuse runtime suspend while the xHCI child is
+active, and to abort it when the PHY did not reach L2; see
 [docs/KERNEL.md](docs/KERNEL.md). Once that is in the kernel, this repo is no
 longer needed.
 

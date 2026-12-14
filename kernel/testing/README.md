@@ -1,7 +1,7 @@
 # Test-only 7.2.6 backport
 
 ```text
-0633-usb-dwc3-qcom-abort-runtime-suspend-if-hs-phy-not-in-l2.patch
+0633-usb-dwc3-qcom-dont-runtime-suspend-under-live-xhci.patch
 ```
 
 This is the same fix as [../README.md](../README.md), backported to Armada's
@@ -17,7 +17,7 @@ behavior on the RP6 before posting the real patch.
 git clone https://github.com/armada-os/armada
 cd armada
 
-cp /path/to/0633-usb-dwc3-qcom-abort-runtime-suspend-if-hs-phy-not-in-l2.patch \
+cp /path/to/0633-usb-dwc3-qcom-dont-runtime-suspend-under-live-xhci.patch \
    packages/kernel/patches/
 ```
 
@@ -26,7 +26,7 @@ kernel patch list and before the `# ============== Build host tools ============
 section:
 
 ```text
-0633-usb-dwc3-qcom-abort-runtime-suspend-if-hs-phy-not-in-l2.patch
+0633-usb-dwc3-qcom-dont-runtime-suspend-under-live-xhci.patch
 ```
 
 Build the kernel with the project's usual kernel build target. The package
@@ -57,13 +57,15 @@ container or host command.
    lsusb
    dmesg | grep 'HS-PHY not in L2'
    cat /sys/devices/platform/soc@0/a600000.usb/power/runtime_status
+   cat /sys/devices/platform/soc@0/a600000.usb/xhci-hcd.*/power/runtime_status
    ```
 
 Expected with the patch:
 
 - the port keeps working after every resume;
-- the warning may still be logged, but the controller stays `active`
-  instead of runtime-suspending;
+- the glue stays `active` instead of runtime-suspending while the xHCI child
+  is active;
+- `dmesg | grep 'HS-PHY not in L2'` does not grow;
 - `power/control` stays `auto` the whole time.
 
 If the port still dies, capture the full `dmesg` around the resume and do not
