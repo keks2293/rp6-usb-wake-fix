@@ -56,6 +56,25 @@ enabled when the PHY is healthy and only skip the bad suspend. It also fixes
 the problem for every distro and every board using this glue driver. See
 [docs/KERNEL.md](docs/KERNEL.md) for the analysis and a patch sketch.
 
+### Upstream status (December 2026)
+
+**Nobody has fixed this exact case upstream yet.** `torvalds/linux` still logs
+the warning and runtime-suspends the controller anyway.
+
+`linux-next` has Qualcomm's PM refactor (distinguishing runtime from system
+suspend) and a change that only checks L2 for a host with wakeup. The RP6 is
+exactly a host with wakeup during runtime suspend, so the check still runs and
+still continues. There is no patch that aborts runtime suspend when the L2
+check fails. See [docs/KERNEL.md](docs/KERNEL.md#upstream-status-2026-12-13)
+for the commits and why they do not cover this bug.
+
+The refactor is useful groundwork: it makes the runtime path explicit, so the
+patch sketched in `docs/KERNEL.md` is now easier to write and submit.
+
+A proposed upstream patch is in [kernel/](kernel/README.md). It is
+`checkpatch`-clean but has not been hardware-tested yet; that directory has
+the recipients, the send command and the test checklist.
+
 ## What this repo does
 
 1. A udev rule runs after Armada's autosuspend rule and sets the controller's
